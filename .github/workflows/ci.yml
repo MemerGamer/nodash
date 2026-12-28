@@ -51,6 +51,10 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
 
       - run: blood --version
+      - name: Get the packages that package.lock names
+        run: |
+          blood pkg fetch
+          git diff --exit-code package.lock
       - run: blood --frozen check
       - run: blood --frozen lint
       - run: blood --frozen test
