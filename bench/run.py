@@ -67,7 +67,10 @@ class App:
         while seen.count(CORNER) < 2:
             if not select.select([main], [], [], 10)[0]:
                 raise SystemExit(f"{program} drew no picture")
-            seen += os.read(main, 1 << 16)
+            piece = os.read(main, 1 << 16)
+            if b"\x1b[6n" in piece:  # "where is the cursor?", which every terminal answers
+                os.write(main, b"\x1b[1;1R")
+            seen += piece
         self.first_picture = (time.perf_counter_ns() - self.start) / 1e6
         os.close(side)
 
@@ -182,7 +185,7 @@ def idle(programs, homes):
                 app.close()
         for name, values in found.items():
             cpu, wakes = (statistics.mean(v) for v in zip(*values))
-            print(f"  {count:,} projects, {name}: {cpu:.3f} ms of processor time per second, {wakes:.1f} wake-ups per second")
+            print(f"  {count:,} projects, {name}: {cpu:.2f} ms of processor time per second, {wakes:.1f} wake-ups per second")
 
 
 def keys(programs, homes):

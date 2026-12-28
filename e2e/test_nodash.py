@@ -88,7 +88,9 @@ class Pane:
         Pane.count += 1
         self.name = f"pane{Pane.count}"
         full = {"TERM": "tmux-256color", "LANG": "C.UTF-8", **env}
-        command = ["env", "-i", *[f"{k}={v}" for k, v in full.items()], *map(str, argv)]
+        # Older versions of tmux sometimes lose the exit status, so a shell writes it down.
+        self.status = Path(cwd) / f"{self.name}-{Server.count}.status"
+        command = ["/bin/sh", "-c", '"$@"; echo $? > "$0.new"; mv "$0.new" "$0"', str(self.status), "env", "-i", *[f"{k}={v}" for k, v in full.items()], *map(str, argv)]
         tmux("new-session", "-d", "-s", self.name, "-x", str(cols), "-y", str(rows), "-c", str(cwd),
              ";", "set-option", "-g", "remain-on-exit", "on", ";", "respawn-pane", "-k", "-c", str(cwd), "--", *command)
 
@@ -129,11 +131,8 @@ class Pane:
 
     def exit_status(self):
         """Waits for the end of the command."""
-        def dead():
-            out = tmux("display-message", "-p", "-t", self.name, "#{pane_dead}:#{pane_dead_status}:#{pane_dead_signal}").strip().split(":")
-            return out if out[0] == "1" and (out[1] or out[2]) else None  # the status can come later
-        out = wait_until(dead, "the end of the program")
-        return int(out[1]) if out[1] else -int(out[2])
+        wait_until(self.status.exists, "the end of the program")
+        return int(self.status.read_text())
 
 
 def project(name, path="/nowhere", opened=None, version=None):
