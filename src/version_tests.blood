@@ -1,0 +1,25 @@
+namespace nodash.version
+
+test "parses released versions" {
+    assert parse("v1.0.5") == .Some(Version { major: 1, minor: 0, patch: 5 })
+    assert parse("1.0.5") == parse("v1.0.5")
+    assert parse("v10.20.30") == .Some(Version { major: 10, minor: 20, patch: 30 })
+}
+
+test "refuses anything that is not a plain version" {
+    let bad: Vec<str> = [
+        "", "v", "1", "1.0", "1.0.0.0", "v1.0.x", "v1.0.", ".1.0", "1..0", "vv1.0.0", "V1.0.0", "v1.0.0-beta", " 1.0.0",
+        "v-1.0.0", "v+1.0.0", "v1.0.0\n", "v1.0.0/../../x", "v99999999999999999999.0.0",
+    ]
+    for text in bad { assert parse(text) is .None }
+}
+
+test "orders versions by number" {
+    let in_order: Vec<str> = ["v0.9.9", "v1.0.5", "v1.0.10", "v1.2.0", "v2.0.0", "v10.0.0"]
+    for i in 1..in_order.len() { assert parse(in_order[i - 1]) < parse(in_order[i]) }
+}
+
+test "the version of this build is valid" {
+    let .Some(v) = parse(CURRENT) else { assert false; return }
+    assert tag(v) == CURRENT
+}

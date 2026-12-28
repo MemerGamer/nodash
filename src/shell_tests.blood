@@ -1,0 +1,162 @@
+namespace nodash.shell
+
+/// Paths that break a command when they are quoted wrongly.
+priv fn nasty_paths() -> Vec<str> {
+    [
+        "/srv/it's here", "/srv/$$HOME", "/srv/a;b", "/srv/`id`", "/srv/$$(id)", "/srv/a\\", "/srv/a\\'b", "/srv/\"x\"", "/srv/'; id; '",
+        "/srv/a\nb", "/srv/日本語 é", "/srv/*?[a]{b,c}~!#&|<>", "/srv/\\\\'", "",
+    ]
+}
+
+/// Reads one single-quoted word the way a POSIX shell does; `None` when it is not one word.
+priv fn read_posix(word: str) -> Option<str> {
+    let out = ""
+    let i: u64 = 0
+    while i < word.len() {
+        if word.byte(i) == '\'' {
+            let end = try { word.find_from("'", i + 1)? } catch { NotFound { .. } => return .None }
+            out.push(word[i + 1..end])
+            i = end + 1
+        } else if word[i..word.len()].starts_with("\\'") {
+            out.push("'")
+            i += 2
+        } else { return .None }
+    }
+    .Some(out)
+}
+
+/// The same for fish, where `\\` and `\'` are escapes inside the quotes.
+priv fn read_fish(word: str) -> Option<str> {
+    if word.len() < 2 || !word.starts_with("'") { return .None }
+    let out = ""
+    let i: u64 = 1
+    while i < word.len() {
+        let rest = word[i..word.len()]
+        if rest.starts_with("'") { return if i + 1 == word.len() { .Some(out) } else { .None } }
+        if rest.starts_with("\\\\") || rest.starts_with("\\'") { i += 1 }
+        let end = i + 1
+        while !word.is_char_boundary(end) { end += 1 }
+        out.push(word[i..end])
+        i = end
+    }
+    .None
+}
+
+test "quotes for POSIX shells" {
+    assert quote_posix("/srv/it's") == "'/srv/it'\\''s'"
+    for path in nasty_paths() { assert read_posix(quote_posix(path)) == .Some(path.clone()) }
+}
+
+test "quotes for fish" {
+    assert quote_fish("/srv/it's") == "'/srv/it\\'s'"
+    assert quote_fish("a\\") == "'a\\\\'"
+    for path in nasty_paths() { assert read_fish(quote_fish(path)) == .Some(path.clone()) }
+}
+
+test "every script enters the quoted path" {
+    for path in nasty_paths() {
+        assert posix_script(path, "/bin/bash").starts_with("cd ${quote_posix(path)}\n")
+        assert fish_script(path, "/usr/bin/fish").starts_with("cd ${quote_fish(path)}\n")
+        assert zsh_shim(path, "/tmp/x", .None).contains("\ncd ${quote_posix(path)}\n")
+    }
+    assert posix_script("-P", "/bin/sh").starts_with("cd './-P'\n")
+}
+
+test "every script stays open in the shell of the user" {
+    assert posix_script("/a", "/opt/my shell/bash").ends_with("\n'/opt/my shell/bash' -i")
+    assert fish_script("/a", "/usr/bin/fish").ends_with("\n'/usr/bin/fish' -i")
+}
+
+test "every script knows nvm and fnm" {
+    let scripts: Vec<str> = [posix_script("/a", "/bin/sh"), fish_script("/a", "/bin/fish"), zsh_shim("/a", "/tmp/x", .None)]
+    for script in scripts {
+        assert script.contains("nvm use")
+        assert script.contains("nvm install")
+        assert script.contains("fnm use")
+        assert script.contains("fnm install")
+    }
+}
+
+test "the zsh file cleans up first and gives ZDOTDIR back" {
+    let with = zsh_shim("/a", "/tmp/nodash-zsh-1", .Some("/home/me/it's"))
+    assert with.contains("command rm -rf -- '/tmp/nodash-zsh-1'\nexport ZDOTDIR='/home/me/it'\\''s'\n")
+    let without = zsh_shim("/a", "/tmp/nodash-zsh-1", .None)
+    assert without.contains("command rm -rf -- '/tmp/nodash-zsh-1'\nunset ZDOTDIR\n")
+    assert (without.find(".zshenv") ?? 0) < (without.find(".zshrc") ?? 0)
+}
+
+test "knows a shell by its file name" {
+    assert kind("/bin/bash") is .Posix
+    assert kind("/bin/dash") is .Posix
+    assert kind("/usr/bin/zsh") is .Zsh
+    assert kind("zsh-5.9") is .Zsh
+    assert kind("/usr/bin/fish") is .Fish
+    assert kind("/home/fisher/bin/bash") is .Posix
+}
+
+/// The arguments of `command`, joined with `|`, without the script itself.
+priv fn arguments(program: str, shell: str, shim: Option<str>) -> str {
+    let cmd = command(terminal(program), shell, "/srv/app", shim)
+    let shown: Vec<str> = [cmd.program.clone()]
+    for a in cmd.args { shown.push(if a.contains("\n") { "SCRIPT" } else { a.clone() }) }
+    std.text.join(shown, "|")
+}
+
+test "every terminal gets the command in its own way" {
+    assert arguments("kitty", "/bin/bash", .None) == "kitty|--hold|--|/bin/bash|-i|-c|SCRIPT"
+    assert arguments("wezterm", "/bin/bash", .None) == "wezterm|start|--|/bin/bash|-i|-c|SCRIPT"
+    assert arguments("gnome-terminal", "/bin/bash", .None) == "gnome-terminal|--|/bin/bash|-i|-c|SCRIPT"
+    let plain: Vec<str> = ["alacritty", "ghostty", "xterm", "konsole"]
+    for program in plain {
+        assert arguments(program, "/usr/bin/fish", .None) == "$program|-e|/usr/bin/fish|-i|-c|SCRIPT"
+    }
+    assert arguments("alacritty", "/bin/zsh", .Some("/tmp/z")) == "alacritty|-e|env|ZDOTDIR=/tmp/z|/bin/zsh|-i"
+}
+
+/// The terminal chosen with `vars` set and `programs` installed, or the message.
+priv fn chosen(vars: Vec<(str, str)>, programs: Vec<str>) -> str fails { std.sys.IoError } {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("PATH", "/usr/bin")
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        for (name, value) in vars { std.sys.Env.Test.set(name, value) }
+        for program in programs {
+            let file = std.sys.AtomicFile.create("/usr/bin/$program", 0o755)?
+            std.sys.AtomicFile.commit(move file)?
+        }
+        try { choose_terminal()?.program } catch { OpenError { message } => message }
+    }
+}
+
+test "prefers the terminal that nodash runs in" {
+    let all: Vec<str> = ["kitty", "alacritty", "wezterm", "ghostty", "xterm", "gnome-terminal", "konsole"]
+    assert chosen([("KITTY_WINDOW_ID", "1")], all)? == "kitty"
+    assert chosen([("ALACRITTY_SOCKET", "/s")], all)? == "alacritty"
+    assert chosen([("ALACRITTY_LOG", "/l")], all)? == "alacritty"
+    assert chosen([("WEZTERM_EXECUTABLE", "/w")], all)? == "wezterm"
+    assert chosen([("TERM_PROGRAM", "ghostty")], all)? == "ghostty"
+    assert chosen([("TERM_PROGRAM", "vscode")], all)? == "xterm"
+}
+
+test "falls back in order" {
+    assert chosen([], ["konsole", "gnome-terminal", "xterm"])? == "xterm"
+    assert chosen([], ["konsole", "gnome-terminal"])? == "gnome-terminal"
+    assert chosen([], ["konsole"])? == "konsole"
+    assert chosen([], ["kitty"])? == "No suitable terminal emulator found"
+    assert chosen([("KITTY_WINDOW_ID", "1")], ["xterm"])? == "kitty not found"
+}
+
+test "temporary folders are private and have a random name" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("nodash-test")?
+        defer { let _ = try std.r#test.TempDir.close(move temp) }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TMPDIR", temp.path())
+            let one = private_folder("nodash-zsh")?
+            let two = private_folder("nodash-zsh")?
+            assert one != two
+            let start = "${temp.path()}/nodash-zsh-"
+            assert one.starts_with(start) && one.len() == start.len() + 32
+            assert std.sys.Fs.stat(one)?.mode & 0o777 == 0o700
+        }
+    }
+}

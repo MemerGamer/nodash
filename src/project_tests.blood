@@ -1,0 +1,188 @@
+namespace nodash.project
+
+const FILE: str = "/home/me/.nodash_projects.json"
+
+/// A list written by nodash 1.0.5, byte for byte.
+const FROM_1_0_5: str = r#"[
+  {
+    "name": "alpha",
+    "path": "/srv/alpha",
+    "last_opened": "2025-08-14T09:12:33.123456789Z",
+    "node_version": "20.1.0"
+  },
+  {
+    "name": "Héllo \"wörld\" 日本語",
+    "path": "/srv/it's here",
+    "last_opened": "2025-08-01T10:20:30.500Z",
+    "node_version": null
+  },
+  {
+    "name": "back\\slash\ttab",
+    "path": "/srv/$HOME;x",
+    "last_opened": null,
+    "node_version": "lts/iron"
+  }
+]"#
+
+priv fn put(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/me")?
+    std.sys.write_text(FILE, text)?
+}
+
+priv fn time(text: str) -> Option<std.time.Timestamp> { .Some(std.time.parse_rfc3339(text) ?? std.time.Timestamp { ns: 0 }) }
+
+/// The error message of loading `FILE`, empty when it loads.
+priv fn load_error() -> str needs { std.sys.Fs } {
+    try {
+        let _ = load(FILE)?
+        ""
+    } catch { e => "$e" }
+}
+
+test "reads a list of 1.0.5" {
+    provide { std.sys.MemFs } {
+        put(FROM_1_0_5)?
+        let list = load(FILE)?
+        assert list.len() == 3
+        assert list[0] == Project { name: "alpha", path: "/srv/alpha", last_opened: time("2025-08-14T09:12:33.123456789Z"), node_version: .Some("20.1.0") }
+        assert list[1].name == "Héllo \"wörld\" 日本語"
+        assert list[1].path == "/srv/it's here"
+        assert list[1].node_version is .None
+        assert list[2] == Project { name: "back\\slash\ttab", path: "/srv/$$HOME;x", node_version: .Some("lts/iron") }
+    }
+}
+
+test "writes the bytes that 1.0.5 writes" {
+    provide { std.sys.MemFs } {
+        put(FROM_1_0_5)?
+        let list = load(FILE)?
+        save(FILE, mut list)?
+        assert std.sys.Fs.read_text(FILE)? == FROM_1_0_5.replace(".500Z", ".500000000Z")
+    }
+}
+
+test "writes an empty list as 1.0.5 does" {
+    provide { std.sys.MemFs } {
+        put("[\n]")?
+        let list = load(FILE)?
+        save(FILE, mut list)?
+        assert std.sys.Fs.read_text(FILE)? == "[]"
+    }
+}
+
+test "names with control characters survive a round trip" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/me")?
+        let list: Vec<Project> = [Project { name: "a\u{1b}[31m\"\\\n\u{0}\u{7f}é😀", path: "/x" }]
+        let before = list.clone()
+        save(FILE, mut list)?
+        assert load(FILE)? == before
+    }
+}
+
+test "a missing file is an empty list, and only looking does not create it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/me")?
+        assert load(FILE)?.is_empty()
+        assert !std.sys.Fs.exists(FILE)?
+    }
+}
+
+test "a file that is not a list gives a message and stays as it is" {
+    let broken: Vec<str> = [
+        "", "{}", "null", "[", "[{]", "[1]", "[{\"name\": \"a\"}]", "[{\"path\": \"/a\"}]", "[{\"name\": 1, \"path\": \"/a\"}]",
+        "[{\"name\": \"a\", \"path\": \"/a\", \"last_opened\": \"yesterday\"}]", "[] []", "[{\"name\": \"a\", \"path\": \"/a\"},]",
+        FROM_1_0_5[0..200],
+    ]
+    for text in broken {
+        provide { std.sys.MemFs } {
+            put(text)?
+            let message = load_error()
+            assert message.starts_with("$FILE is not a valid nodash project list: ")
+            assert message.contains("The file was not changed.")
+            let refused = try {
+                let _ = update(FILE) { list =>
+                    list.push(Project { name: "new", path: "/new" })
+                    true
+                }?
+                false
+            } catch { e => !"$e".is_empty() }
+            assert refused
+            assert std.sys.Fs.read_text(FILE)? == text
+        }
+    }
+}
+
+test "the message says which project is wrong" {
+    provide { std.sys.MemFs } {
+        put("[{\"name\": \"a\", \"path\": \"/a\"}, {\"name\": \"b\"}]")?
+        assert load_error().contains("project 2 has no \"path\"")
+        put("[\n  {\"name\": oops}\n]")?
+        assert load_error().contains("line 2")
+    }
+}
+
+test "skips fields it does not know and accepts missing optional ones" {
+    provide { std.sys.MemFs } {
+        put("[{\"tags\": [1, {\"x\": null}], \"name\": \"a\", \"path\": \"/a\"}]")?
+        assert load(FILE)? == [Project { name: "a", path: "/a" }]
+    }
+}
+
+test "sorts the newest first, then the rest by name" {
+    let list: Vec<Project> = [
+        Project { name: "b", path: "/b" },
+        Project { name: "old", path: "/o", last_opened: time("2025-01-01T00:00:00Z") },
+        Project { name: "a", path: "/a" },
+        Project { name: "new", path: "/n", last_opened: time("2025-01-01T00:00:00.000000001Z") },
+        Project { name: "B", path: "/B" },
+    ]
+    sort(mut list)
+    let names: Vec<str> = []
+    for p in list { names.push(p.name.clone()) }
+    assert std.text.join(names, " ") == "new old B a b"
+}
+
+test "an update works on the file as it is now" {
+    provide { std.sys.MemFs } {
+        put("[]")?
+        let _ = update(FILE) { list => { list.push(Project { name: "one", path: "/1" }); true } }?
+        let _ = update(FILE) { list => { list.push(Project { name: "two", path: "/2" }); true } }?
+        let _ = update(FILE) { list => { list.clear(); false } }?
+        assert load(FILE)?.len() == 2
+    }
+}
+
+test "formats times like 1.0.5" {
+    let same: Vec<str> = ["2025-08-14T09:12:33.000000001Z", "1999-12-31T23:59:59.999999999Z", "2024-02-29T00:00:00.000000000Z"]
+    for text in same { assert format_time(std.time.parse_rfc3339(text)?) == text }
+    assert format_time(std.time.parse_rfc3339("2025-08-14T09:12:33+02:00")?) == "2025-08-14T07:12:33.000000000Z"
+}
+
+test "finds the version in .nvmrc" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("20.1.0\n", .Some("20.1.0")), ("v18", .Some("18")), ("  v20.1.0  \r\n", .Some("20.1.0")), ("lts/*\n", .Some("lts/*")),
+        ("# comment\n\nv22\n", .Some("22")), ("", .None), ("\n\n", .None),
+    ]
+    for (text, want) in cases {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/p")?
+            assert node_version("/p") is .None
+            std.sys.write_text("/p/.nvmrc", text)?
+            assert node_version("/p") == want
+        }
+    }
+}
+
+test "names a folder" {
+    assert folder_name("/srv/my app") == "my app"
+    assert folder_name("/srv/app/") == "app"
+    assert folder_name("/") == "Unknown"
+}
+
+test "the list needs a home folder" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert list_path()? == FILE
+    }
+}

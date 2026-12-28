@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+  # The key of apt.llvm.org. Ubuntu 22.04 itself has no Clang that is new enough for Blood.
+  LLVM_KEY: 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+  OLD_SHA256: 94387d39e0bdd9e96ab75ef9e5b03bf548bfae2ea01818044c5ab27aa750e294
+
+jobs:
+  build:
+    name: Check, test and build
+    # A program needs at least the glibc of the system it was built on, so this one stays old.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Clang
+        run: |
+          curl -fsSL --proto '=https' https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/llvm.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" | grep -q "^fpr:::::::::$LLVM_KEY:"
+          sudo install -m 644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang-18 lld-18
+          echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
+
+      - name: Install Blood
+        run: |
+          archive="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          curl -fsSL --proto '=https' "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - run: blood --version
+      - name: Get the packages that package.lock names
+        run: |
+          blood pkg fetch
+          git diff --exit-code package.lock
+      - run: blood --frozen check
+      - run: blood --frozen lint
+      - run: blood --frozen test
+
+      - name: Build for any x86-64 processor
+        id: build
+        env:
+          BLOOD_CPU: generic
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)",*$/\1/p' package.blood)
+          grep -q "CURRENT: str = \"v$version\"" src/version.blood
+          blood --frozen build -o "nodash-linux-v$version"
+          echo "file=nodash-linux-v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check that the file runs on other systems
+        run: tools/check-portable.sh "${{ steps.build.outputs.file }}" 2.35
+
+      - name: Smoke test
+        run: |
+          "./${{ steps.build.outputs.file }}" version
+          "./${{ steps.build.outputs.file }}" help
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nodash-linux
+          path: ${{ steps.build.outputs.file }}
+          if-no-files-found: error
+
+  e2e:
+    name: End to end (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nodash-linux
+
+      - name: Install the shells, tmux and an emulator for old processors
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends tmux zsh fish dash qemu-user
+
+      - name: Run on a processor of 2008
+        run: |
+          chmod +x nodash-linux-v*
+          qemu-x86_64 -cpu Nehalem ./nodash-linux-v* version
+
+      # The published 1.0.5 needs a newer glibc than Ubuntu 22.04 has.
+      - name: Get nodash 1.0.5 to compare with
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          curl -fsSL --proto '=https' https://github.com/MemerGamer/nodash/releases/download/v1.0.5/nodash-linux-v1.0.5 -o "$RUNNER_TEMP/nodash-1.0.5"
+          echo "$OLD_SHA256  $RUNNER_TEMP/nodash-1.0.5" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/nodash-1.0.5"
+          echo "NODASH_OLD=$RUNNER_TEMP/nodash-1.0.5" >> "$GITHUB_ENV"
+
+      - name: Test the program in a real terminal
+        run: NODASH=$(echo ./nodash-linux-v*) python3 e2e/test_nodash.py -v
