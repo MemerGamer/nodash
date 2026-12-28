@@ -130,10 +130,10 @@ class Pane:
     def exit_status(self):
         """Waits for the end of the command."""
         def dead():
-            out = tmux("display-message", "-p", "-t", self.name, "#{pane_dead} #{pane_dead_status} #{pane_dead_signal}").split(" ")
-            return out if out[0] == "1" else None
-        out = wait_until(dead, f"the end of the program:\n{self.text()}")
-        return int(out[1]) if out[1].strip() else -int(out[2])
+            out = tmux("display-message", "-p", "-t", self.name, "#{pane_dead}:#{pane_dead_status}:#{pane_dead_signal}").strip().split(":")
+            return out if out[0] == "1" and (out[1] or out[2]) else None  # the status can come later
+        out = wait_until(dead, "the end of the program")
+        return int(out[1]) if out[1] else -int(out[2])
 
 
 def project(name, path="/nowhere", opened=None, version=None):
@@ -458,8 +458,9 @@ class Opening(Case):
         got = {k: v for k, v in got.items() if k not in ("_", "SHLVL", "TERM", "PWD", "OLDPWD")}
         inner = Pane(argv, got, self.dir)
         out = self.dir / "result"
-        time.sleep(0.5)
-        inner.write(f"/usr/bin/env -0 > {out}.tmp; pwd >> {out}.tmp; mv {out}.tmp {out}\n")
+        inner.settled()
+        # The empty line answers zsh when it asks about "insecure directories", as on GitHub's Ubuntu.
+        inner.write(f"\n/usr/bin/env -0 > {out}.tmp; pwd >> {out}.tmp; mv {out}.tmp {out}\n")
         try:
             wait_until(out.exists, "the shell")
         except AssertionError:

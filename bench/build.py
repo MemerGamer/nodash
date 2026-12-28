@@ -4,9 +4,11 @@
     python3 bench/build.py --rust FOLDER --blood FOLDER
 
 FOLDER is a checkout of nodash 1.0.5 and of this version. Both are copied to a temporary folder, so
-nothing in them changes. The Rust packages must be downloaded already (`cargo fetch`), and the Blood
-packages too (`blood pkg fetch`). Both compilers use every processor core and come with their
-standard library compiled. "From nothing" includes the packages that each program uses.
+nothing in them changes. The Rust packages must be downloaded already (`cargo fetch`); this script
+downloads those of Blood. Both compilers use every processor core and come with their standard
+library compiled. "From nothing" compiles the packages that each program uses, but does not download
+them. Blood shares compiled code between projects in the cache folder of the user, so every build
+from nothing gets a new cache folder with just the packages in it.
 """
 
 import argparse
@@ -52,29 +54,33 @@ def main():
         cargo = ["cargo", "build", "--release", "--offline"]
         build = ["blood", "--db", store, "build", "-o", os.path.join(folder, "nodash")]
         test = ["blood", "--db", store, "test"]
-        rust_env, blood_env = {"CARGO_TARGET_DIR": target}, {"BLOOD_CPU": "generic"}
+        packages, cache = os.path.join(folder, "packages"), os.path.join(folder, "cache")
+        rust_env, blood_env = {"CARGO_TARGET_DIR": target}, {"BLOOD_CPU": "generic", "XDG_CACHE_HOME": cache}
+        run(["blood", "pkg", "fetch"], blood, XDG_CACHE_HOME=packages)
         times = {}
 
         def note(name, seconds):
             times.setdefault(name, []).append(seconds)
 
+        def forget():
+            for old in (target, store, cache):
+                shutil.rmtree(old, ignore_errors=True)
+            shutil.copytree(packages, cache, symlinks=True)
+
         for _ in range(3):
-            shutil.rmtree(target, ignore_errors=True)
-            shutil.rmtree(store, ignore_errors=True)
+            forget()
             note("from nothing, rust", run(cargo, rust, **rust_env))
             note("from nothing, blood", run(build, blood, **blood_env))
         for i in range(1, 6):
-            change(os.path.join(rust, "src/help.rs"), "Node.js project dashboard", i)
+            change(os.path.join(rust, "src/tui.rs"), "Add New Project", i)
             note("one line changed, rust", run(cargo, rust, **rust_env))
-            change(os.path.join(blood, "src/main.blood"), "Node.js project dashboard", i)
+            change(os.path.join(blood, "src/main.blood"), "Add New Project", i)
             note("one line changed, blood", run(build, blood, **blood_env))
-        shutil.rmtree(store)
-        note("all unit tests from nothing, blood", run(test, blood))
+        forget()
+        note("all unit tests from nothing, blood", run(test, blood, **blood_env))
         for i in range(3):
-            change(os.path.join(blood, "src/shell.blood"), "No suitable terminal emulator found", 0)
-            with open(os.path.join(blood, "src/project.blood"), "a") as f:
-                f.write(f"\n// change {i}\n")
-            note("unit tests after a change, blood", run(test, blood))
+            change(os.path.join(blood, "src/project.blood"), "Fix it or move it away", i + 1)
+            note("unit tests after a change, blood", run(test, blood, **blood_env))
         for name, values in times.items():
             show(name, values)
 
