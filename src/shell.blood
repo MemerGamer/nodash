@@ -146,7 +146,7 @@ pub fn private_folder(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.s
         std.sys.Fs.create_dir_mode(dir, 0o700)?
         dir
     } catch {
-        std.sys.IoError { kind, path } => fail OpenError { message: "Cannot create the temporary folder $path: ${kind.message()}" },
+        std.sys.IoError { kind, path } => fail OpenError { message: "Cannot create a temporary folder (${kind.message()}): $path" },
         std.os.Errno { code } => fail OpenError { message: "Cannot create a temporary folder: ${std.os.Errno { code }.message()}" },
     }
 }
@@ -165,7 +165,7 @@ priv fn write_shim(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Ra
     } catch {
         std.sys.IoError { kind, .. } => {
             remove_private_folder(dir)
-            fail OpenError { message: "Cannot write to $dir: ${kind.message()}" }
+            fail OpenError { message: "Cannot write a temporary file (${kind.message()}): $dir" }
         },
     }
     dir
@@ -214,7 +214,7 @@ priv fn start(cmd: std.sys.Command) needs { std.sys.Process } fails { OpenError 
 
 /// Opens the project at `path` in a new terminal window.
 pub fn open(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OpenError } {
-    if !(std.sys.Fs.exists(path) ?? true) { fail OpenError { message: "The folder $path does not exist" } }
+    if !(std.sys.Fs.exists(path) ?? true) { fail OpenError { message: "This folder does not exist: $path" } }
     let term = choose_terminal()?
     let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/bash"
     let shim: Option<str> = if kind(shell) is .Zsh { .Some(write_shim(path)?) } else { .None }

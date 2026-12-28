@@ -154,7 +154,7 @@ test "a failed open shows the reason and leaves the list alone" {
         let _ = d.press(terminal.KEY_DOWN, 0)
         assert screen(mut d, 80, 24).contains(" Commands ")
         let _ = d.press(terminal.KEY_ENTER, 0)
-        assert screen(mut d, 80, 24).contains("The folder /srv/béta does not exist")
+        assert screen(mut d, 80, 24).contains("This folder does not exist: /srv/béta")
     }
 }
 
