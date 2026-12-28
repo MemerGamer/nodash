@@ -2,9 +2,17 @@
 
 ![demo.png](demo.png)
 
-`nodash` is a modern terminal-based project launcher and manager for nvm node projects — fast, minimal, and built with Rust.
+`nodash` is a modern terminal-based project launcher and manager for nvm node projects — fast, minimal, and written in [Blood](https://github.com/anomalyco/blood).
 
 Easily manage and open your most-used dev projects with a slick TUI interface.
+
+> [!NOTE]
+> Versions up to 1.0.5 were written in Rust. Since 2.0.0, nodash is written in Blood, a young
+> language that is still **pre-alpha**: it changes often, and its compiler and libraries have seen
+> far less use than those of Rust. nodash pins the exact compiler version and is tested end to end
+> for this reason. If something breaks, please
+> [open an issue](https://github.com/MemerGamer/nodash/issues). The Rust version stays available as
+> [v1.0.5](https://github.com/MemerGamer/nodash/tree/v1.0.5), and both use the same project list.
 
 ---
 
@@ -16,8 +24,8 @@ Easily manage and open your most-used dev projects with a slick TUI interface.
 - **Intelligent Sorting**: Projects are automatically sorted by their "last opened" date, with the most recent at the top.
 - **Quick Search**: Filter projects instantly by name or path.
 - **Clean TUI**: A modern, minimalist text-user interface designed for clarity and theme compatibility.
-- **Self-Updating**: Keep `nodash` up-to-date directly from GitHub releases.
-- **Minimal footprint**: Built with Rust for speed, efficiency, and portability.
+- **Self-Updating**: Keep `nodash` up-to-date directly from GitHub releases; every download is checked against its published checksum.
+- **Minimal footprint**: One small program that needs nothing but glibc.
 
 ---
 
@@ -73,7 +81,9 @@ To install the latest version:
 curl -sSL https://raw.githubusercontent.com/MemerGamer/nodash/main/install.sh | bash
 ```
 
-> Requires `curl` and `sudo` to move the binary to `/usr/local/bin`.
+> Requires an x86-64 PC with glibc 2.35 or newer (such as Ubuntu 22.04 or Debian 12), `curl`, and
+> `sudo` to install the program to `/usr/local/bin`. The script checks the download against the
+> checksum of the release.
 
 ### Arch Linux
 
@@ -111,7 +121,8 @@ Adds the current working directory as a new project in your `nodash` list. It wi
 nodash update
 ```
 
-Check for updates and self-update the binary to the latest version.
+Check for updates and self-update the binary to the latest version. If `pacman` installed nodash, this
+command only tells you how to update it: `yay -Syu nodash-bin`.
 
 ### Interactive Controls (within the TUI)
 
@@ -126,23 +137,37 @@ Check for updates and self-update the binary to the latest version.
 
 ## 🔧 Building from Source
 
-To build a release binary manually:
+You need [Blood](https://github.com/anomalyco/blood) 0.0.25 and Clang 16 or newer. Blood changes
+from week to week, so other versions may refuse the code.
 
 ```bash
-cargo build --release
+blood build -o nodash
 ```
 
-This will generate the binary at:
+This makes a program for processors from about 2013 on (Haswell and newer). For a program that runs on
+every x86-64 processor, like the released one:
 
 ```bash
-target/release/nodash
+BLOOD_CPU=generic blood build -o nodash
 ```
 
 You can move it to a directory in your `PATH` for easy access:
 
 ```bash
-cp target/release/nodash /usr/local/bin/
+sudo install -m 755 nodash /usr/local/bin/
 ```
+
+### Tests
+
+```bash
+blood check && blood lint && blood test
+NODASH=./nodash python3 e2e/test_nodash.py
+```
+
+The second line runs the program in a real terminal. It needs `tmux`, and also tests the shells `bash`,
+`dash`, `zsh` and `fish` where they are installed. It opens no windows and leaves your project list alone.
+
+[docs/BENCHMARK.md](docs/BENCHMARK.md) compares nodash 2.0.0 with the Rust version.
 
 ---
 

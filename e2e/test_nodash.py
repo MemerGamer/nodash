@@ -559,11 +559,11 @@ class Opening(Case):
         self.script("kitty", f"echo $$ > {self.dir}/kitty-pid; exec sleep 60")
         pane = self.open_project(KITTY_WINDOW_ID="1")
         wait_until(lambda: self.saved()[0]["last_opened"], "the time of opening")
+        pid = int((self.dir / "kitty-pid").read_text())
+        self.assertNotEqual(os.getsid(pid), os.getsid(pane.pid()))  # so closing the window spares it
         pane.keys("q")
         self.assertEqual(pane.exit_status(), 0)
-        pid = int((self.dir / "kitty-pid").read_text())
         os.kill(pid, 0)
-        self.assertNotEqual(os.getsid(pid), os.getsid(0))
         os.kill(pid, signal.SIGKILL)
 
 
@@ -661,6 +661,36 @@ esac''')
         self.script("sudo", f'chmod 755 {self.program.parent}; "$@"')
         self.assertEqual(self.update().returncode, 0)
         self.assertEqual(self.program.read_bytes(), b"#!/bin/sh\necho new\n")
+
+
+class Install(Case):
+    """`install.sh` with a fake curl."""
+
+    NAME = "nodash-linux-v2.0.0"
+
+    def install(self, checksum=None, sums=None):
+        release = self.dir / "release"
+        release.mkdir(exist_ok=True)
+        shutil.copy(NODASH, release / self.NAME)
+        checksum = checksum or hashlib.sha256(NODASH.read_bytes()).hexdigest()
+        (release / "SHA256SUMS").write_text(sums if sums is not None else f"{checksum}  {self.NAME}\n")
+        self.script("curl", f'cp "{release}/$(basename "$4")" "$6"; [ "$1 $2 $3 $5" = "-fsSL --proto =https -o" ]')
+        self.target = self.dir / "nodash"
+        script = Path(__file__).parent.parent / "install.sh"
+        done = subprocess.run(["bash", script], env={**self.env, "NODASH_INSTALL_PATH": str(self.target)}, cwd=self.dir, capture_output=True, text=True)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        return done
+
+    def test_installs(self):
+        done = self.install()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.target.read_bytes(), NODASH.read_bytes())
+        self.assertEqual(self.run_nodash("version", program=self.target).stdout, "nodash version: v2.0.0\n")
+
+    def test_refuses_a_wrong_or_missing_checksum(self):
+        for case in ({"checksum": "0" * 64}, {"sums": ""}, {"sums": "x\n"}):
+            self.assertEqual(self.install(**case).returncode, 1)
+            self.assertFalse(self.target.exists())
 
 
 if __name__ == "__main__":
