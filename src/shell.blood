@@ -1,0 +1,217 @@
+/// Opening a project: the terminal to start, the shell in it, and the commands that shell runs.
+namespace nodash.shell
+
+/// Why a project could not be opened, in words for the screen.
+pub struct OpenError { message: str }
+
+/// The shells that need commands of their own; every other one gets the POSIX commands.
+@derive(Copy, Eq, Show)
+pub enum Kind { Posix, Zsh, Fish }
+
+/// The kind of the shell program `shell`, by its file name.
+pub fn kind(shell: str) -> Kind {
+    let name = nodash.project.folder_name(shell)
+    if name.contains("fish") { .Fish } else if name.contains("zsh") { .Zsh } else { .Posix }
+}
+
+// ---------------------------------------------------------------- quoting
+
+/// `text` as one word for bash, zsh and other POSIX shells: nothing is special between single
+/// quotes, so only the quote itself needs care.
+pub fn quote_posix(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// `text` as one word for fish, where a backslash escapes `\` and `'` between single quotes.
+pub fn quote_fish(text: str) -> str { "'${text.replace("\\", "\\\\").replace("'", "\\'")}'" }
+
+/// `path` in a form `cd` cannot take for an option.
+priv fn cd_target(path: str) -> str { if path.starts_with("-") { "./$path" } else { path.clone() } }
+
+// ---------------------------------------------------------------- shell commands
+
+priv const POSIX_LOAD_NVM: str = r#"export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+if [ -s "$NVM_DIR/nvm.sh" ]; then
+  . "$NVM_DIR/nvm.sh"
+elif [ -s /usr/share/nvm/init-nvm.sh ]; then
+  . /usr/share/nvm/init-nvm.sh
+elif [ -s "$HOME/.config/nvm/nvm.sh" ]; then
+  . "$HOME/.config/nvm/nvm.sh"
+fi
+if command -v nvm >/dev/null 2>&1; then
+  nvm use 2>/dev/null || nvm install
+elif command -v fnm >/dev/null 2>&1; then
+  eval "$(fnm env)"
+  fnm use 2>/dev/null || fnm install
+elif command -v node >/dev/null 2>&1; then
+  echo 'Node.js available'
+else
+  echo 'No Node.js version manager found'
+fi
+hash -r
+"#
+
+priv const FISH_USE_NODE: str = r#"if functions -q nvm
+  nvm use 2>/dev/null; or nvm install
+else if command -q fnm
+  fnm env | source
+  fnm use 2>/dev/null; or fnm install
+else if command -q node
+  echo 'Node.js available'
+else
+  echo 'No Node.js version manager found'
+end
+"#
+
+/// What bash and other POSIX shells run: enter the project, pick its Node.js version, and stay
+/// open in an interactive `shell`.
+pub fn posix_script(path: str, shell: str) -> str {
+    "cd ${quote_posix(cd_target(path))}\n$POSIX_LOAD_NVM${quote_posix(shell)} -i"
+}
+
+/// The same for fish.
+pub fn fish_script(path: str, shell: str) -> str {
+    "cd ${quote_fish(cd_target(path))}\n$FISH_USE_NODE${quote_fish(shell)} -i"
+}
+
+/// The `.zshrc` in the private folder `shim`. zsh has no way to run commands and then stay
+/// interactive, so it starts with this file. It first removes its folder and gives `ZDOTDIR` back
+/// (`user_dir`, when it was set), then loads the user's own `.zshrc` and enters the project.
+pub fn zsh_shim(path: str, shim: str, user_dir: Option<str>) -> str {
+    let restore = match user_dir {
+        .Some(dir) => "export ZDOTDIR=${quote_posix(dir)}",
+        .None => "unset ZDOTDIR",
+    }
+    let load = r#"if [ -f "${ZDOTDIR:-$HOME}/.zshrc" ]; then
+  . "${ZDOTDIR:-$HOME}/.zshrc"
+fi
+"#
+    "# nodash: temporary start-up file\ncommand rm -rf -- ${quote_posix(shim)}\n$restore\n${load}cd ${quote_posix(cd_target(path))}\n$POSIX_LOAD_NVM"
+}
+
+// ---------------------------------------------------------------- terminals
+
+/// A terminal program and the arguments that come before the command it runs.
+pub struct Terminal {
+    program: str
+    before: Vec<str>
+}
+
+/// How `program` takes a command.
+pub fn terminal(program: str) -> Terminal {
+    let before: Vec<str> = match program {
+        "kitty" => ["--hold", "--"],
+        "wezterm" => ["start", "--"],
+        "gnome-terminal" => ["--"],
+        _ => ["-e"],
+    }
+    Terminal { program: program.clone(), before }
+}
+
+priv fn is_set(name: str) -> bool needs { std.sys.Env } { std.sys.Env.var(name).is_some() }
+
+/// The terminal nodash itself runs in, if it is one that nodash knows.
+priv fn current_terminal() -> Option<str> needs { std.sys.Env } {
+    if is_set("KITTY_WINDOW_ID") { return .Some("kitty") }
+    if is_set("ALACRITTY_SOCKET") || is_set("ALACRITTY_LOG") { return .Some("alacritty") }
+    if is_set("WEZTERM_EXECUTABLE") { return .Some("wezterm") }
+    let program = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    if program == "ghostty" || program == "Ghostty" { return .Some("ghostty") }
+    .None
+}
+
+priv fn installed(program: str) -> bool needs { std.sys.Env, std.sys.Fs } { std.sys.which(program, .BinaryOnly).is_some() }
+
+/// The terminal to open: the one nodash runs in, else the first installed fallback.
+pub fn choose_terminal() -> Terminal needs { std.sys.Env, std.sys.Fs } fails { OpenError } {
+    if current_terminal() is .Some(program) {
+        if !installed(program) { fail OpenError { message: "$program not found" } }
+        return terminal(program)
+    }
+    let fallbacks: [str; 3] = ["xterm", "gnome-terminal", "konsole"]
+    for program in fallbacks {
+        if installed(program) { return terminal(program) }
+    }
+    fail OpenError { message: "No suitable terminal emulator found" }
+}
+
+// ---------------------------------------------------------------- start
+
+/// A private folder (mode 0700, random name) in the temporary folder.
+pub fn private_folder(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { OpenError } {
+    try {
+        let dir = std.path.join(std.sys.temp_dir(), "$prefix-${std.enc.hex_str(std.sys.Random.bytes(16)?)}")
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        dir
+    } catch {
+        std.sys.IoError { kind, path } => fail OpenError { message: "Cannot create the temporary folder $path: ${kind.message()}" },
+        std.os.Errno { code } => fail OpenError { message: "Cannot create a temporary folder: ${std.os.Errno { code }.message()}" },
+    }
+}
+
+priv fn write_shim(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { OpenError } {
+    let dir = private_folder("nodash-zsh")?
+    let text = zsh_shim(path, dir, std.sys.Env.var("ZDOTDIR"))
+    try {
+        std.sys.write_text(std.path.join(dir, ".zshrc"), text)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Fs.remove_tree(dir)
+            fail OpenError { message: "Cannot write to $dir: ${kind.message()}" }
+        },
+    }
+    dir
+}
+
+/// The full command: `term` running `shell` for the project at `path`. zsh gets the folder `shim`
+/// through `env`, so the setting reaches this shell only, and not the other windows of the terminal.
+pub fn command(term: Terminal, shell: str, path: str, shim: Option<str>) -> std.sys.Command {
+    let cmd = std.sys.command(term.program)
+    for a in term.before { std.sys.arg(mut cmd, a) }
+    if shim is .Some(dir) {
+        std.sys.arg(mut cmd, "env")
+        std.sys.arg(mut cmd, "ZDOTDIR=$dir")
+    }
+    std.sys.arg(mut cmd, shell)
+    std.sys.arg(mut cmd, "-i")
+    if shim is .None {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, if kind(shell) is .Fish { fish_script(path, shell) } else { posix_script(path, shell) })
+    }
+    cmd
+}
+
+/// How long to watch a new terminal for an early failure, such as a missing display.
+priv const WATCH_NS: u64 = 200_000_000
+
+/// Starts `cmd` on its own, so that it outlives nodash, and reports it when it fails at once.
+priv fn start(cmd: std.sys.Command) needs { std.sys.Process } fails { OpenError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: true, reset_sigpipe: true, detached: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { kind, .. } => fail OpenError { message: "Cannot start ${cmd.program}: ${kind.message()}" },
+    }
+    let ended: Option<std.sys.Exit> = child.wait_within(WATCH_NS) ?? .None
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child: kept, error: _ }) => kept.abort(), // only on Windows
+    }
+    match ended {
+        .None | .Some(.Code { code: 0 }) => {},
+        .Some(status) => fail OpenError { message: "${cmd.program} stopped at once ($status)" },
+    }
+}
+
+/// Opens the project at `path` in a new terminal window.
+pub fn open(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { OpenError } {
+    if !(std.sys.Fs.exists(path) ?? true) { fail OpenError { message: "The folder $path does not exist" } }
+    let term = choose_terminal()?
+    let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/bash"
+    let shim: Option<str> = if kind(shell) is .Zsh { .Some(write_shim(path)?) } else { .None }
+    try { start(command(term, shell, path, shim))? } catch {
+        OpenError { message } => {
+            if shim is .Some(dir) { let _ = try std.sys.Fs.remove_tree(dir) }
+            fail OpenError { message }
+        },
+    }
+}

@@ -1,0 +1,242 @@
+/// The project list: `~/.nodash_projects.json`, in the format of nodash 1.0.5.
+namespace nodash.project
+
+/// One saved project.
+@derive(Eq)
+pub struct Project {
+    name: str
+    path: str
+    last_opened: Option<std.time.Timestamp> = .None
+    node_version: Option<str> = .None
+}
+
+/// Why the list could not be used. The file itself is left as it was.
+pub enum ListError {
+    NoHome
+    Unreadable { path: str, reason: str }
+    Malformed { path: str, reason: str }
+    Unwritable { path: str, reason: str }
+}
+
+impl std.Show for ListError {
+    fn show(e: Self, mut out: str) {
+        out.push(match e {
+            .NoHome => "HOME is not set, so there is no place for the project list",
+            .Unreadable { path, reason } => "Cannot read $path: $reason. The file was not changed.",
+            .Malformed { path, reason } => "$path is not a valid nodash project list: $reason. The file was not changed. Fix it or move it away, then start nodash again.",
+            .Unwritable { path, reason } => "Cannot save $path: $reason. The file was not changed.",
+        })
+    }
+}
+
+/// `~/.nodash_projects.json`.
+pub fn list_path() -> str needs { std.sys.Env } fails { ListError } {
+    let .Some(home) = std.sys.home_dir() else { fail .NoHome }
+    std.path.join(home, ".nodash_projects.json")
+}
+
+// ---------------------------------------------------------------- JSON
+
+/// What is wrong with a list, in words.
+priv struct BadList { reason: str }
+
+priv fn bad_json(e: std.json.Bad, text: str) -> BadList {
+    let at = e.location(text)
+    BadList { reason: "expected ${e.expected} at line ${at.line}, column ${at.column}" }
+}
+
+priv fn read_optional(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    .Some(p.read_str()?)
+}
+
+priv fn read_project(mut p: std.json.Pull, number: u64) -> Project fails { std.json.Bad, BadList } {
+    let name: Option<str> = .None
+    let path: Option<str> = .None
+    let last_opened: Option<std.time.Timestamp> = .None
+    let node_version: Option<str> = .None
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        match key {
+            "name" => { name = .Some(p.read_str()?) },
+            "path" => { path = .Some(p.read_str()?) },
+            "node_version" => { node_version = read_optional(mut p)? },
+            "last_opened" => {
+                if read_optional(mut p)? is .Some(text) {
+                    last_opened = try { .Some(std.time.parse_rfc3339(text)?) } catch {
+                        std.Malformed { .. } => fail BadList { reason: "project $number has an invalid \"last_opened\" date" },
+                    }
+                }
+            },
+            _ => p.skip_value()?,
+        }
+    }
+    let .Some(found_name) = name else { fail BadList { reason: "project $number has no \"name\"" } }
+    let .Some(found_path) = path else { fail BadList { reason: "project $number has no \"path\"" } }
+    Project { name: found_name, path: found_path, last_opened, node_version }
+}
+
+/// Reads a whole list. Unknown fields are skipped, as in 1.0.5.
+priv fn decode(text: str) -> Vec<Project> fails { BadList } {
+    try {
+        let p = std.json.Pull.new(text)
+        let out: Vec<Project> = []
+        p.enter_array()?
+        while p.next_elem_kind()? is .Some(_) {
+            out.push(read_project(mut p, out.len() + 1)?)
+        }
+        if !p.at_end() { fail BadList { reason: "there is text after the list" } }
+        out
+    } catch {
+        BadList { reason } => fail BadList { reason },
+        e => fail bad_json(e, text),
+    }
+}
+
+/// `t` as 1.0.5 writes it: RFC 3339 in UTC with nanoseconds.
+pub fn format_time(t: std.time.Timestamp) -> str {
+    let u = std.time.utc(t)
+    let out = std.time.format_civil(u, "%Y-%m-%dT%H:%M:%S.")
+    let nano = "${u.time.nano.to_u64()}"
+    out.push(std.text.repeat("0", 9 - nano.len()))
+    out.push(nano)
+    out.push("Z")
+    out
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, key: str, value: Option<str>) {
+    out.push_str("    \"")
+    out.push_str(key)
+    out.push_str("\": ")
+    match value {
+        .Some(text) => std.json.push_str(mut out, text),
+        .None => out.push_str("null"),
+    }
+}
+
+/// Writes the list with the layout of 1.0.5, so a list that both versions share does not change
+/// back and forth.
+priv fn encode(projects: Vec<Project>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16 + projects.len() * 160)
+    if projects.is_empty() {
+        out.push_str("[]")
+        return out
+    }
+    out.push_str("[")
+    for i in 0..projects.len() {
+        out.push_str(if i == 0 { "\n  {\n" } else { ",\n  {\n" })
+        push_field(mut out, "name", .Some(projects[i].name.clone()))
+        out.push_str(",\n")
+        push_field(mut out, "path", .Some(projects[i].path.clone()))
+        out.push_str(",\n")
+        let opened: Option<str> = if projects[i].last_opened is .Some(t) { .Some(format_time(t)) } else { .None }
+        push_field(mut out, "last_opened", opened)
+        out.push_str(",\n")
+        push_field(mut out, "node_version", projects[i].node_version.clone())
+        out.push_str("\n  }")
+    }
+    out.push_str("\n]")
+    out
+}
+
+// ---------------------------------------------------------------- the file
+
+/// Reads the list at `path`; a missing file is an empty list.
+pub fn load(path: str) -> Vec<Project> needs { std.sys.Fs } fails { ListError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            // A link to nothing also reads as "not found", but there the list has gone missing.
+            if kind is .NotFound && !(std.sys.Fs.exists(path) ?? true) { return [] }
+            fail .Unreadable { path: path.clone(), reason: kind.message() }
+        },
+        std.Malformed { .. } => fail .Malformed { path: path.clone(), reason: "it is not UTF-8 text" },
+    }
+    try { decode(text)? } catch { BadList { reason } => fail .Malformed { path: path.clone(), reason } }
+}
+
+/// Newest first; projects that were never opened follow, by name.
+pub fn sort(mut projects: Vec<Project>) {
+    projects.sort_by { a, b =>
+        match (a.last_opened, b.last_opened) {
+            (.Some(x), .Some(y)) => std.Ord.cmp(y.ns, x.ns),
+            (.Some(_), .None) => .Less,
+            (.None, .Some(_)) => .Greater,
+            (.None, .None) => std.text.cmp(a.name, b.name),
+        }
+    }
+}
+
+/// Sorts `projects` and replaces the file in one step. A list that is a symbolic link stays one.
+pub fn save(path: str, mut projects: Vec<Project>) needs { std.sys.Fs } fails { ListError } {
+    sort(mut projects)
+    try {
+        let target = if std.sys.Fs.exists(path)? { std.sys.Fs.resolve(path)? } else { path.clone() }
+        std.sys.Fs.write(target, std.bytes.Bytes.into_vec(encode(projects)))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Unwritable { path: path.clone(), reason: kind.message() },
+    }
+}
+
+/// Reads the list again, lets `change` edit it, and saves it when `change` answers `true`. Working
+/// on the file as it is now keeps what another nodash wrote in the meantime; the lock on the
+/// folder keeps two of them from doing this at once.
+@inline
+pub fn update(path: str, change: (mut Vec<Project>) -> bool) -> Vec<Project> needs { std.sys.Fs } fails { ListError } {
+    let guard = lock_folder(path)
+    defer unlock(move guard)
+    let projects = load(path)?
+    if change(mut projects) { save(path, mut projects)? }
+    projects
+}
+
+/// Holds the folder of the list open and locked; empty when the file system has no locks.
+linear struct FolderLock { fd: Option<std.os.Fd> }
+
+fn lock_folder(path: str) -> FolderLock needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(std.path.parent(path)?, .Read)?
+        let _ = try std.sys.Fs.lock(fd, .Exclusive)
+        FolderLock { fd: .Some(move fd) }
+    } catch {
+        std.sys.IoError { .. } | NotFound { .. } => FolderLock { fd: .None },
+    }
+}
+
+fn unlock(move guard: FolderLock) needs { std.sys.Fs } {
+    let FolderLock { fd } = move guard
+    match move fd {
+        .Some(open) => std.sys.Fs.close_quiet(move open),
+        .None => {},
+    }
+}
+
+// ---------------------------------------------------------------- projects
+
+/// The version in the `.nvmrc` of the folder `path`, without a leading `v`.
+pub fn node_version(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_regular_bounded(std.path.join(path, ".nvmrc"), 65536)?.to_str()?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    for line in text.lines() {
+        let word = line.trim()
+        if word.is_empty() || word.starts_with("#") { continue }
+        return .Some(word.strip_prefix("v") ?? word)
+    }
+    .None
+}
+
+/// The last part of `path`, or `Unknown` for `/`.
+pub fn folder_name(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let part = parts[parts.len() - 1 - i]
+        if !part.is_empty() { return part.clone() }
+    }
+    "Unknown"
+}

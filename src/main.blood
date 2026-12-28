@@ -1,0 +1,121 @@
+/// nodash: a dashboard for Node.js projects in the terminal.
+namespace nodash
+
+/// What `nodash help` prints.
+pub fn help() -> str {
+    "nodash ${nodash.version.CURRENT} - Node.js project dashboard\n$HELP_BODY"
+}
+
+const HELP_BODY: str = r"
+USAGE:
+    nodash [COMMAND]
+
+COMMANDS:
+    help      Show this help message
+    add       Add current directory as a project
+    update    Update nodash to the latest version
+    version   Show the current version of nodash
+
+INTERACTIVE CONTROLS:
+    ↑/↓       Navigate projects
+    Enter     Open selected project
+    a         Add new project
+    /         Search projects
+    Esc       Clear search
+    q         Quit
+"
+
+/// `nodash add`: saves the current folder.
+pub fn add_current_folder() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { nodash.project.ListError, std.sys.IoError } {
+    let path = std.sys.Fs.resolve(".")?
+    let name = nodash.project.folder_name(path)
+    let version = nodash.project.node_version(path)
+    let known = false
+    let _ = nodash.project.update(nodash.project.list_path()?) { list =>
+        for p in list {
+            if p.path == path { known = true }
+        }
+        if !known { list.push(nodash.project.Project { name: name.clone(), path: path.clone(), node_version: version.clone() }) }
+        !known
+    }?
+    if known {
+        std.sys.Stdio.write_out("Project already exists in nodash\n")?
+        return
+    }
+    let found = if version is .Some(v) { "Node version: ${terminal.sanitize(v)}" } else { "No .nvmrc file found" }
+    std.sys.Stdio.write_out("✅ Added '${terminal.sanitize(name)}' to nodash\n   Path: ${terminal.sanitize(path)}\n   $found\n")?
+}
+
+/// Reads lines from standard input.
+struct Lines { waiting: std.bytes.Bytes }
+
+/// Prints `question` and reads one trimmed line; `None` at the end of the input.
+fn Lines.ask(mut l: Lines, question: str) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(question)?
+    loop {
+        if std.bytes.find_byte_opt(l.waiting.view_of(), '\n') is .Some(end) {
+            let line = std.text.from_utf8_lossy(l.waiting.view_of()[0..end])
+            l.waiting.consume(end + 1)
+            return .Some(line.trim())
+        }
+        if std.sys.Stdio.read_in(mut l.waiting)? == 0 { return .None }
+    }
+}
+
+/// The `a` key: asks for a project on the normal screen, as in earlier versions.
+fn add_by_hand() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { nodash.project.ListError, std.sys.IoError } {
+    let lines = Lines { waiting: std.bytes.Bytes.new() }
+    std.sys.Stdio.write_out("\nAdd New Project\n---------------\n")?
+    let name = lines.ask("Project name: ")? ?? ""
+    let path = if name.is_empty() { "" } else { lines.ask("Project path: ")? ?? "" }
+    if path.is_empty() {
+        let _ = lines.ask("\nNothing was added.\n\nPress Enter to return to dashboard...")?
+        return
+    }
+    let version = nodash.project.node_version(path)
+    let _ = nodash.project.update(nodash.project.list_path()?) { list =>
+        list.push(nodash.project.Project { name: name.clone(), path: path.clone(), node_version: version.clone() })
+        true
+    }?
+    let found = if version is .Some(v) { "Node version detected: ${terminal.sanitize(v)}" } else { "No .nvmrc file found." }
+    let _ = lines.ask("\nProject added.\n$found\n\nPress Enter to return to dashboard...")?
+}
+
+/// The dashboard, until the user quits.
+fn dashboard() -> u8
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+        std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+    }
+    fails { nodash.project.ListError, std.sys.IoError } {
+    let file = nodash.project.list_path()?
+    let dash = nodash.dashboard.Dash.new(file, nodash.project.load(file)?)
+    while nodash.dashboard.run(mut dash) {
+        if dash.leave is .Quit { return 0 }
+        add_by_hand()?
+        dash.set_projects(nodash.project.load(file)?)
+    }
+    std.sys.Stdio.eprintln("nodash: the dashboard needs a terminal")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let args = std.os.args()
+        try {
+            if args.is_empty() { return dashboard()? }
+            match args[0] {
+                "help" | "--help" | "-h" => std.sys.Stdio.write_out(help())?,
+                "add" => add_current_folder()?,
+                "update" => nodash.update.run()?,
+                "version" | "--version" | "-v" => std.sys.Stdio.write_out("nodash version: ${nodash.version.CURRENT}\n")?,
+                other => std.sys.Stdio.write_out("Unknown command: ${terminal.sanitize(other)}\nUse 'nodash help' for available commands\n")?,
+            }
+            0
+        } catch {
+            nodash.update.UpdateError { message } => { std.sys.Stdio.eprintln("nodash: $message"); 1 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("nodash: ${terminal.sanitize(path)}: ${kind.message()}"); 1 },
+            e => { std.sys.Stdio.eprintln("nodash: $e"); 1 },
+        }
+    }
+}

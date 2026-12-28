@@ -1,0 +1,313 @@
+/// The dashboard: the project list on the whole screen, with search.
+namespace nodash.dashboard
+
+const CYAN: tui.Color = tui.Color.ansi(14)
+const GREEN: tui.Color = tui.Color.ansi(10)
+const WHITE: tui.Color = tui.Color.ansi(15)
+const GRAY: tui.Color = tui.Color.ansi(8)
+const RED: tui.Color = tui.Color.ansi(1)
+const BLACK: tui.Color = tui.Color.ansi(0)
+
+/// Keys without a character (arrows, F1, volume, ...) have codes from this private Unicode range.
+const FIRST_KEY_CODE: u32 = 0xE000
+const LAST_KEY_CODE: u32 = 0xF8FF
+
+/// Why the dashboard left the screen.
+@derive(Copy, Eq, Show)
+pub enum Leave { Quit, Add }
+
+/// Everything the screen shows.
+pub struct Dash {
+    /// The file behind the list.
+    file: str
+    projects: Vec<nodash.project.Project>
+    /// Positions in `projects` that match the search, in list order.
+    shown: Vec<u64> = []
+    /// Lower-case name and path of each project, made at the first search.
+    index: Vec<str> = []
+    /// Position in `shown`.
+    selected: u64 = 0
+    /// First position of `shown` on the screen.
+    top: u64 = 0
+    searching: bool = false
+    query: str = ""
+    /// A problem to show in place of the key help, until the next key.
+    problem: Option<str> = .None
+    leave: Leave = .Quit
+}
+
+/// A dashboard for the list in `file`.
+pub fn Dash.new(file: str, move projects: Vec<nodash.project.Project>) -> Dash {
+    let d = Dash { file: file.clone(), projects }
+    d.set_projects(std.mem.take(mut d.projects))
+    d
+}
+
+/// Replaces the list, keeps the search, and selects the first row.
+pub fn Dash.set_projects(mut d: Dash, move projects: Vec<nodash.project.Project>) {
+    d.projects = projects
+    d.index = []
+    d.filter()
+}
+
+/// Works out `shown` for the current search. Upper and lower case count as the same.
+fn Dash.filter(mut d: Dash) {
+    d.selected = 0
+    d.top = 0
+    d.shown.clear()
+    if d.query.is_empty() {
+        for i in 0..d.projects.len() { d.shown.push(i) }
+        return
+    }
+    if d.index.is_empty() {
+        for p in d.projects { d.index.push(std.text.lower("${p.name}\n${p.path}")) }
+    }
+    let wanted = std.text.lower(d.query)
+    for i in 0..d.index.len() {
+        if d.index[i].contains(wanted) { d.shown.push(i) }
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// `text` without anything a terminal could act on, on one line. Names and versions come from
+/// files and folder names, so they are not trusted.
+fn clean(text: str) -> str {
+    if !terminal.has_term_hazard(text) { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    terminal.push_sanitized(mut out, text, false)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A box with `title` in its top border, as in earlier versions of nodash.
+@inline
+fn framed(mut v: tui.View<()>, title: str, title_style: tui.TextOptions, border: tui.Color, height: u16, body: (mut tui.View<()>) -> ()) {
+    let outer = v.open_box(width: .Fill, height: .Fixed(height))
+    defer v.end(move outer)
+    v.col(width: .Fill, height: .Fill, border: .Single, border_color: border) { v => body(mut v) }
+    // The children of a box lie on top of each other, so the title covers part of the border.
+    v.row(width: .Fill, padding: .{ left: 1, right: 1 }) { v => v.text(title, title_style) }
+}
+
+/// `2026-12-28 15:04` in local time.
+fn local_minute(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let at = try { std.time.local(t)? } catch { std.sys.IoError { .. } => std.time.utc(t) }
+    std.time.format_civil(at, "%Y-%m-%d %H:%M")
+}
+
+/// The colors of a piece of a row; the selected row is black on cyan throughout.
+fn ink(color: tui.Color, selected: bool) -> tui.Style {
+    if selected { .{ foreground: BLACK, background: CYAN, bold: true } } else { .{ foreground: color } }
+}
+
+/// One project row: number, name, Node.js version and the time it was last opened.
+fn draw_row(mut v: tui.View<()>, p: nodash.project.Project, number: u64, selected: bool) needs { std.sys.Clock } {
+    let bar = if selected { CYAN } else { tui.Color {} }
+    v.rich(width: .Fill, height: .Fixed(1), background: bar) { v =>
+        v.span(if selected { "❯ " } else { "  " }, ink(WHITE, selected))
+        v.span("$number. ", ink(GRAY, selected))
+        v.span(clean(p.name), .{ bold: true, ..ink(WHITE, selected) })
+        if p.node_version is .Some(version) {
+            v.span(" (Node ", ink(GRAY, selected))
+            v.span(clean(version), ink(GREEN, selected))
+            v.span(")", ink(GRAY, selected))
+        }
+        if p.last_opened is .Some(t) { v.span(" - ${local_minute(t)}", ink(GRAY, selected)) }
+    }
+}
+
+fn draw_list(mut d: Dash, mut v: tui.View<()>, title: str, height: u16) needs { std.sys.Clock } {
+    framed(mut v, title, .{ foreground: CYAN, bold: true }, CYAN, height) { v =>
+        if d.shown.is_empty() {
+            v.text("No projects found.", foreground: GRAY, italic: true)
+            return
+        }
+        let rows = std.num.max(height.to_u64(), 3) - 2
+        // Scroll only as far as the selected row needs, and leave no gap at the end.
+        if d.selected < d.top { d.top = d.selected }
+        if d.selected >= d.top + rows { d.top = d.selected + 1 - rows }
+        d.top = std.num.min(d.top, d.shown.len().saturating_sub(rows))
+        for at in d.top..std.num.min(d.top + rows, d.shown.len()) {
+            let i = d.shown[at]
+            draw_row(mut v, d.projects[i], i + 1, at == d.selected)
+        }
+    }
+}
+
+/// A key and what it does.
+struct Hint { key: str, label: str, color: tui.Color = CYAN }
+
+fn draw_footer(d: Dash, mut v: tui.View<()>) {
+    if d.problem is .Some(text) {
+        framed(mut v, " Problem ", .{ foreground: RED, bold: true }, RED, 3) { v =>
+            v.text(clean(text), width: .Fill, align: .Center, foreground: WHITE)
+        }
+        return
+    }
+    let hints: Vec<Hint> = if d.searching {
+        [Hint { key: "ESC", label: " exit search" }, Hint { key: "↑↓", label: " navigate" }, Hint { key: "ENTER", label: " open", color: GREEN }]
+    } else {
+        [
+            Hint { key: "↑↓", label: " navigate" }, Hint { key: "ENTER", label: " open", color: GREEN },
+            Hint { key: "A", label: " add" }, Hint { key: "/", label: " search" }, Hint { key: "Q", label: " quit", color: RED },
+        ]
+    }
+    framed(mut v, " Commands ", .{ foreground: GRAY, bold: true }, GRAY, 3) { v =>
+        v.rich(width: .Fill, align: .Center) { v =>
+            for i in 0..hints.len() {
+                if i > 0 { v.span(" | ") }
+                v.span(hints[i].key, foreground: hints[i].color, bold: true)
+                v.span(hints[i].label, foreground: WHITE)
+            }
+        }
+    }
+}
+
+/// Draws the whole screen. A window that is too low for everything first loses the search box,
+/// whose text then moves into the title of the list, and below 8 rows the key help.
+pub fn draw(mut d: Dash, mut v: tui.View<()>) needs { std.sys.Clock } {
+    let (width, height) = (v.width(), v.height())
+    let counts = "${d.shown.len()}/${d.projects.len()}"
+    let filtered = d.searching && !d.query.is_empty()
+    let title = if d.projects.is_empty() { " Projects (No projects yet) " } else if filtered { " Projects ($counts) " } else { " Projects " }
+    if height < 8 {
+        if filtered { title = " ${clean(d.query)} ($counts) " }
+        draw_list(mut d, mut v, title, height)
+        return
+    }
+    let room = height - 5
+    let screen = v.open_col(width: .Fixed(width), height: .Fixed(height))
+    defer v.end(move screen)
+    v.col(width: .Fill, height: .Fixed(height - 3), padding: .all(1)) { v =>
+        if d.searching && room >= 6 {
+            framed(mut v, " Search Projects ", .{ foreground: GREEN, bold: true }, CYAN, 3) { v =>
+                if d.query.is_empty() {
+                    v.text("Type to search projects...", foreground: GRAY, italic: true)
+                } else {
+                    // The end is what the user is typing, so a long search loses its start.
+                    v.text(clean(d.query), width: .Fill, cut: .Left, foreground: WHITE)
+                }
+            }
+            draw_list(mut d, mut v, title, room - 3)
+        } else {
+            if filtered { title = " Search: ${clean(d.query)} ($counts) " }
+            draw_list(mut d, mut v, title, room)
+        }
+    }
+    draw_footer(d, mut v)
+}
+
+// ---------------------------------------------------------------- keys
+
+/// Opens the selected project and notes the time in the list.
+fn Dash.open_selected(mut d: Dash)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if d.selected >= d.shown.len() { return }
+    let project = d.projects[d.shown[d.selected]].clone()
+    try {
+        nodash.shell.open(project.path)?
+        let now = std.sys.Clock.wall()
+        let version = nodash.project.node_version(project.path)
+        let list = nodash.project.update(d.file) { list =>
+            for p in mut list {
+                if p.path == project.path && p.name == project.name {
+                    p.last_opened = .Some(now)
+                    p.node_version = version.clone()
+                    return true
+                }
+            }
+            false
+        }?
+        d.set_projects(move list)
+    } catch {
+        nodash.shell.OpenError { message } => { d.problem = .Some(message) },
+        e => { d.problem = .Some("$e") },
+    }
+}
+
+/// Keys that edit the search.
+fn Dash.press_in_search(mut d: Dash, code: u32) {
+    if code == terminal.KEY_ESCAPE {
+        d.searching = false
+        d.query = ""
+        d.filter()
+    } else if code == terminal.KEY_BACKSPACE {
+        if d.query.is_empty() { return }
+        d.query = d.query[0..d.query.floor_char_boundary(d.query.len() - 1)].clone()
+        d.filter()
+    } else if code >= ' ' && !(code >= FIRST_KEY_CODE && code <= LAST_KEY_CODE) {
+        d.type_text(std.text.from_scalar(code))
+    }
+}
+
+/// Reacts to one key.
+pub fn Dash.press(mut d: Dash, code: u32, mods: u8) -> tui.Action
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    d.problem = .None
+    let plain = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER) == 0
+    if !plain { return .None } // `tui` quits on Ctrl-C
+    if code == terminal.KEY_DOWN {
+        if d.selected + 1 < d.shown.len() { d.selected += 1 }
+    } else if code == terminal.KEY_UP {
+        if d.selected > 0 { d.selected -= 1 }
+    } else if code == terminal.KEY_ENTER {
+        d.open_selected()
+    } else if d.searching {
+        d.press_in_search(code)
+    } else if code == 'q' {
+        d.leave = .Quit
+        return .Quit
+    } else if code == 'a' {
+        d.leave = .Add
+        return .Quit
+    } else if code == '/' {
+        d.searching = true
+    }
+    .Redraw
+}
+
+/// Adds typed or pasted text to the search.
+fn Dash.type_text(mut d: Dash, text: str) {
+    d.query.push(clean(text))
+    d.filter()
+}
+
+/// Reacts to one event of the terminal; `input` holds the bytes of a paste.
+pub fn Dash.on_event(mut d: Dash, event: terminal.Event, input: [u8]) -> tui.Action
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    match event {
+        .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .None } else { d.press(code, mods) },
+        .Paste { span } => {
+            if !d.searching { return .None }
+            d.type_text(std.text.from_utf8_lossy(input[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
+            .Redraw
+        },
+        _ => .None,
+    }
+}
+
+/// Shows the dashboard until the user leaves it; `false` when there is no usable terminal.
+pub fn run(mut d: Dash) -> bool
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+        std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+    } {
+    // No mouse, so that selecting text works as usual, and no questions to the terminal, whose
+    // late answers could end up in the shell.
+    let config = tui.RunConfig { mouse: false, probes: false }
+    let rt = tui.Runtime.new<()>(80, 24, .Dark, terminal.caps_from_env(), config)
+    // An empty theme keeps the terminal's own background and text color.
+    rt.set_theme(tui.Theme {})
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(inbox)
+    d.leave = .Quit
+    let status = tui.run(
+        mut rt, mut d, config, wake, inbox,
+        { mut d, mut v => draw(mut d, mut v) },
+        { _, move _message => .None },
+        { mut d, event, input => d.on_event(event, input) },
+    )
+    status == 0
+}

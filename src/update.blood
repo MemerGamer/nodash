@@ -1,0 +1,137 @@
+/// `nodash update`: finds the newest release, checks what it downloads, and replaces the program.
+/// Downloads go through `curl` and checksums through `sha256sum`, because the TLS and hash code of
+/// Blood has not been audited yet.
+namespace nodash.update
+
+const API: str = "https://api.github.com/repos/MemerGamer/nodash/releases/latest"
+const DOWNLOADS: str = "https://github.com/MemerGamer/nodash/releases/download"
+/// The Arch Linux package that installs these releases.
+const AUR_PACKAGE: str = "nodash-bin"
+
+/// Why the update stopped. The installed program is still the old one.
+pub struct UpdateError { message: str }
+
+/// Whether `latest` replaces `current`.
+pub fn is_newer(latest: nodash.version.Version, current: nodash.version.Version) -> bool { latest > current }
+
+/// The release in GitHub's answer `json`.
+fn read_release(json: str) -> nodash.version.Version fails { UpdateError } {
+    let tag = try { std.json.Cursor.new(json).field("tag_name")?.as_str()? } catch {
+        std.json.Bad { .. } => fail UpdateError { message: "GitHub sent an answer that nodash does not understand" },
+    }
+    let .Some(version) = nodash.version.parse(tag) else {
+        fail UpdateError { message: "The latest release has an unexpected version: ${terminal.sanitize(tag)}" }
+    }
+    version
+}
+
+/// The checksum for `file` in the text of a `SHA256SUMS` file.
+pub fn find_checksum(sums: str, file: str) -> Option<str> {
+    for line in sums.lines() {
+        // `<64 hex digits>  name`, with `*` before the name when it was read as binary.
+        if line.len() <= 66 { continue }
+        if line[66..line.len()] != file || !(line[64..66] == "  " || line[64..66] == " *") { continue }
+        for i in 0..64 {
+            if !std.text.is_ascii_hexdigit(line.byte(i)) { return .None }
+        }
+        return .Some(std.text.ascii_lower_str(line[0..64].clone()))
+    }
+    .None
+}
+
+priv fn command(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+/// Runs `cmd` and answers what it printed; `what` starts the message when it fails.
+fn read_from(cmd: std.sys.Command, what: str) -> str needs { std.sys.Process } fails { UpdateError } {
+    let output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => fail UpdateError { message: "$what: cannot run ${cmd.program}: ${kind.message()}" },
+    }
+    if !(output.status is .Code { code: 0 }) {
+        let detail = terminal.sanitize(output.stderr.trim())
+        fail UpdateError { message: if detail.is_empty() { "$what: ${cmd.program} failed" } else { "$what: $detail" } }
+    }
+    output.stdout
+}
+
+priv fn fetch(address: str, to: str) needs { std.sys.Process } fails { UpdateError } {
+    let _ = read_from(command("curl", ["-fsSL", "--proto", "=https", "-o", to.clone(), "--", address.clone()]), "Download failed")?
+}
+
+/// Downloads `file` of release `tag` into `dir` and checks it against the published checksums.
+fn download(tag: str, file: str, dir: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UpdateError, std.sys.IoError } {
+    let address = "$DOWNLOADS/$tag/$file"
+    std.sys.Stdio.write_out("⬇️  Downloading: $address\n")?
+    let program = std.path.join(dir, file)
+    let sums = std.path.join(dir, "SHA256SUMS")
+    fetch(address, program)?
+    fetch("$DOWNLOADS/$tag/SHA256SUMS", sums)?
+    let published = try { std.sys.Fs.read_text(sums)? } catch { std.Malformed { .. } => "", _ => ? }
+    let .Some(wanted) = find_checksum(published, file) else {
+        fail UpdateError { message: "The release has no checksum for $file, so it was not installed" }
+    }
+    let line = read_from(command("sha256sum", ["--", program.clone()]), "Cannot check the download")?
+    if !line.starts_with("$wanted ") {
+        fail UpdateError { message: "The download does not match its published checksum, so it was not installed" }
+    }
+    std.sys.Stdio.write_out("🔐 Checksum matches\n")?
+    program
+}
+
+/// Puts the program `from` in place of `target` in one step, through `sudo` when the folder of
+/// `target` belongs to someone else.
+fn replace_program(from: str, target: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UpdateError, std.sys.IoError } {
+    std.sys.Stdio.write_out("⚙️  Replacing $target\n")?
+    let program = std.sys.Fs.read(from)?
+    try {
+        let file = std.sys.AtomicFile.create(target, 0o755)?
+        try { file.write_all(program)? } catch { e => { std.sys.AtomicFile.abort(move file); fail e } }
+        std.sys.AtomicFile.commit(move file)?
+        return
+    } catch {
+        std.sys.IoError { kind, path } => if !(kind is .Denied) { fail std.sys.IoError { kind, path } },
+    }
+    std.sys.Stdio.write_out("🔒 Permission denied. Retrying with sudo...\n")?
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command("sudo", ["install", "-m", "755", "--", from.clone(), target.clone()]), options)?
+    if !(std.sys.IoChild.wait(move child)? is .Code { code: 0 }) { fail UpdateError { message: "sudo could not replace $target" } }
+}
+
+/// The pacman package that owns `file`, if there is one.
+fn owning_package(file: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.which("pacman", .BinaryOnly) is .None { return .None }
+    try { .Some(read_from(command("pacman", ["-Qoq", "--", file.clone()]), "pacman")?.trim()) } catch { UpdateError { .. } => .None }
+}
+
+/// Runs the whole update and says what it does.
+pub fn run()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { UpdateError, std.sys.IoError } {
+    let .Some(current) = nodash.version.parse(nodash.version.CURRENT) else { fail UpdateError { message: "This build has no version" } }
+    let answer = read_from(command("curl", ["-fsSL", "--proto", "=https", "--max-time", "30", "--", API]), "Cannot ask GitHub for the latest release")?
+    let latest = read_release(answer)?
+    let tag = nodash.version.tag(latest)
+    if !is_newer(latest, current) {
+        let note = if latest == current { "" } else { " (the latest release is $tag)" }
+        std.sys.Stdio.write_out("You are already running the latest version: ${nodash.version.CURRENT}$note\n")?
+        return
+    }
+    let program = std.sys.Process.self_path()?
+    if owning_package(program) is .Some(package) {
+        let name = if package.is_empty() { AUR_PACKAGE } else { terminal.sanitize(package) }
+        std.sys.Stdio.write_out("nodash $tag is available. pacman installed this copy, so update it with:\n    yay -Syu $name\n")?
+        return
+    }
+    std.sys.Stdio.write_out("Updating from version ${nodash.version.CURRENT} to $tag\n")?
+    let dir = try { nodash.shell.private_folder("nodash-update")? } catch {
+        nodash.shell.OpenError { message } => fail UpdateError { message },
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    replace_program(download(tag, "nodash-linux-$tag", dir)?, program)?
+    std.sys.Stdio.write_out("✅ Updated successfully to $tag\n")?
+}
