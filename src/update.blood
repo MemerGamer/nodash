@@ -29,12 +29,11 @@ fn read_release(json: str) -> nodash.version.Version fails { UpdateError } {
 pub fn find_checksum(sums: str, file: str) -> Option<str> {
     for line in sums.lines() {
         // `<64 hex digits>  name`, with `*` before the name when it was read as binary.
-        if line.len() <= 66 { continue }
-        if line[66..line.len()] != file || !(line[64..66] == "  " || line[64..66] == " *") { continue }
-        for i in 0..64 {
-            if !std.text.is_ascii_hexdigit(line.byte(i)) { return .None }
-        }
-        return .Some(std.text.ascii_lower_str(line[0..64].clone()))
+        let digits: u64 = 0
+        while digits < line.len() && std.text.is_ascii_hexdigit(line.byte(digits)) { digits += 1 }
+        if digits != 64 { continue }
+        let rest = line[64..line.len()]
+        if rest == "  $file" || rest == " *$file" { return .Some(std.text.ascii_lower_str(line[0..64].clone())) }
     }
     .None
 }
@@ -70,7 +69,10 @@ fn download(tag: str, file: str, dir: str) -> str
     let sums = std.path.join(dir, "SHA256SUMS")
     fetch(address, program)?
     fetch("$DOWNLOADS/$tag/SHA256SUMS", sums)?
-    let published = try { std.sys.Fs.read_text(sums)? } catch { std.Malformed { .. } => "", _ => ? }
+    let published = try { std.sys.Fs.read_text(sums)? } catch {
+        std.Malformed { .. } => fail UpdateError { message: "The checksum file of the release is damaged, so nothing was installed" },
+        _ => ?
+    }
     let .Some(wanted) = find_checksum(published, file) else {
         fail UpdateError { message: "The release has no checksum for $file, so it was not installed" }
     }
@@ -131,7 +133,7 @@ pub fn run()
     let dir = try { nodash.shell.private_folder("nodash-update")? } catch {
         nodash.shell.OpenError { message } => fail UpdateError { message },
     }
-    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    defer { nodash.shell.remove_private_folder(dir) }
     replace_program(download(tag, "nodash-linux-$tag", dir)?, program)?
     std.sys.Stdio.write_out("✅ Updated successfully to $tag\n")?
 }

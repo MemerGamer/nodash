@@ -1,0 +1,52 @@
+namespace nodash.update
+
+const SUM: str = "94387d39e0bdd9e96ab75ef9e5b03bf548bfae2ea01818044c5ab27aa750e294"
+
+priv fn version(text: str) -> nodash.version.Version { nodash.version.parse(text) ?? nodash.version.Version { major: 0, minor: 0, patch: 0 } }
+
+test "only a higher version is an update" {
+    assert is_newer(version("v2.0.1"), version("v2.0.0"))
+    assert is_newer(version("2.0.10"), version("v2.0.9"))
+    assert !is_newer(version("2.0.0"), version("v2.0.0"))
+    assert !is_newer(version("v1.0.5"), version("v2.0.0"))
+}
+
+test "reads the release from GitHub's answer" {
+    assert read_release("{\"url\": \"x\", \"tag_name\": \"v2.1.0\", \"draft\": false}")? == version("v2.1.0")
+    assert read_release("{\"tag_name\": \"2.1.0\"}")? == version("v2.1.0")
+}
+
+test "refuses an answer it does not understand" {
+    let bad: Vec<str> = ["", "<html>", "{}", "[]", "{\"tag_name\": 2}", "{\"tag_name\": \"../../evil\"}", "{\"tag_name\": \"nightly\"}", "{\"tag_name\": \"v2.1.0"]
+    for text in bad {
+        let refused = try {
+            let _ = read_release(text)?
+            false
+        } catch { UpdateError { .. } => true }
+        assert refused
+    }
+}
+
+test "a refused version cannot send codes to the terminal" {
+    let shown = try {
+        let _ = read_release("{\"tag_name\": \"\\u001b]0;x\\u0007\"}")?
+        ""
+    } catch { UpdateError { message } => message }
+    assert !shown.is_empty() && !terminal.has_term_hazard(shown)
+}
+
+test "finds the checksum of exactly this file" {
+    let other = std.text.repeat("0", 64)
+    let sums = "$other  nodash-linux-v2.0.0.sig\n$SUM  nodash-linux-v2.0.0\n"
+    assert find_checksum(sums, "nodash-linux-v2.0.0") == .Some(SUM)
+    assert find_checksum("$SUM *nodash-linux-v2.0.0", "nodash-linux-v2.0.0") == .Some(SUM)
+    assert find_checksum("${std.text.upper(SUM)}  nodash-linux-v2.0.0\r\n", "nodash-linux-v2.0.0") == .Some(SUM)
+    assert find_checksum(sums, "nodash-linux-v2.0.1") is .None
+    assert find_checksum("", "nodash-linux-v2.0.0") is .None
+}
+
+test "refuses a line that is not a checksum" {
+    let short = SUM[0..63].clone()
+    let bad: Vec<str> = ["$SUM nodash", "$short  nodash", "${short}g  nodash", "$SUM  dir/nodash", "  nodash", "${short}é  nodash", "${short}é nodash", "nodash"]
+    for text in bad { assert find_checksum(text, "nodash") is .None }
+}

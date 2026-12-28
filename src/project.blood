@@ -199,7 +199,7 @@ linear struct FolderLock { fd: Option<std.os.Fd> }
 fn lock_folder(path: str) -> FolderLock needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open(std.path.parent(path)?, .Read)?
-        let _ = try std.sys.Fs.lock(fd, .Exclusive)
+        let _ = try std.sys.Fs.lock(fd, .Exclusive) // no locks on this file system
         FolderLock { fd: .Some(move fd) }
     } catch {
         std.sys.IoError { .. } | NotFound { .. } => FolderLock { fd: .None },

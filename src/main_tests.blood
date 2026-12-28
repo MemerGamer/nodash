@@ -1,0 +1,38 @@
+namespace nodash
+
+/// What the add dialog prints, and the list after it, when the user types `typed`. The folder
+/// `/srv/my app` asks for Node.js 20.
+priv fn dialog(typed: str) -> (str, Vec<nodash.project.Project>)
+    fails { nodash.project.ListError, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Fs.make_dir_all("/home/me")?
+        std.sys.Fs.make_dir_all("/srv/my app")?
+        std.sys.write_text("/srv/my app/.nvmrc", "v20\n")?
+        std.sys.Stdio.Capture.feed_text(typed)
+        add_by_hand()?
+        (std.sys.Stdio.Capture.stdout_text()?, nodash.project.load(nodash.project.list_path()?)?)
+    }
+}
+
+test "adds a project by hand" {
+    let (shown, list) = dialog(" My App \n/srv/my app\n\n")?
+    assert list == [nodash.project.Project { name: "My App", path: "/srv/my app", node_version: .Some("20") }]
+    assert shown.contains("Project added.\nNode version detected: 20\n")
+    let (other, _) = dialog("x\n/srv\n\n")?
+    assert other.contains("No .nvmrc file found.")
+}
+
+test "adds nothing without a name or a path" {
+    for typed in ["", "\n", "\n\n", "name", "name\n", "name\n\n", "name\n  \n\n"] {
+        let (shown, list) = dialog(typed)?
+        assert list.is_empty()
+        assert shown.contains("Nothing was added.")
+    }
+}
+
+test "the help names every command and key" {
+    let text = help()
+    assert text.starts_with("nodash v2.0.0 - Node.js project dashboard\n")
+    for word in ["help", "add", "update", "version", "Enter", "Esc", "/", "q"] { assert text.contains("\n    $word ") }
+}

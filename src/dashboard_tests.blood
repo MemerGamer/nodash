@@ -1,0 +1,201 @@
+namespace nodash.dashboard
+
+const FILE: str = "/home/me/.nodash_projects.json"
+
+/// Two terminal attacks: one with ESC, one with the single-byte form, and a text direction mark.
+const HOSTILE: str = "a\u{1b}]0;owned\u{7}\u{9b}31m\u{202e}\nz"
+
+priv fn project(name: str, version: Option<str>) -> nodash.project.Project {
+    nodash.project.Project { name: name.clone(), path: "/srv/${std.text.lower(name)}", node_version: version.clone() }
+}
+
+priv fn few() -> Dash {
+    Dash.new(FILE, [project("alpha", .Some("20.1.0")), project("Béta", .None), project("日本語", .Some("18")), project("gamma", .None)])
+}
+
+priv fn many(n: u64) -> Dash {
+    let list: Vec<nodash.project.Project> = []
+    for i in 0..n { list.push(project("app-$i", .None)) }
+    Dash.new(FILE, list)
+}
+
+/// The screen for `d` in a window of `cols` by `rows`.
+priv fn screen(mut d: Dash, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<()>(cols, rows)
+    provide { std.sys.Clock.Fixed } {
+        let _ = app.draw { mut v => draw(mut d, mut v) }
+    }
+    app.text()
+}
+
+/// Presses keys in a world without files and programs.
+priv fn press(mut d: Dash, keys: Vec<u32>) -> tui.Action {
+    let last: tui.Action = .None
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        for key in keys { last = d.press(key, 0) }
+    }
+    last
+}
+
+priv fn selected_name(d: Dash) -> str { d.projects[d.shown[d.selected]].name.clone() }
+
+test "draws the whole screen" {
+    let d = few()
+    let want: Vec<str> = [
+        "",
+        " ┌ Projects ────────────────────────────────────────────────────┐",
+        " │❯ 1. alpha (Node 20.1.0)                                      │",
+        " │  2. Béta                                                     │",
+        " │  3. 日本語 (Node 18)                                         │",
+        " │  4. gamma                                                    │",
+        " └──────────────────────────────────────────────────────────────┘",
+        "",
+        "┌ Commands ──────────────────────────────────────────────────────┐",
+        "│      ↑↓ navigate | ENTER open | A add | / search | Q quit      │",
+        "└────────────────────────────────────────────────────────────────┘",
+    ]
+    let difference = tui.golden_diff(std.text.join(want, "\n"), screen(mut d, 66, 11)) ?? "none"
+    assert difference == "none"
+}
+
+test "shows the search, and no quit key while searching" {
+    let d = few()
+    let _ = press(mut d, ['/'])
+    let empty = screen(mut d, 80, 24)
+    assert empty.contains("Search Projects") && empty.contains("Type to search projects...")
+    assert empty.contains("ESC exit search | ↑↓ navigate | ENTER open")
+    assert !empty.contains("quit") && !empty.contains("add")
+    let _ = press(mut d, ['q'])
+    assert d.query == "q" && d.searching
+}
+
+test "searches name and path, whatever the case" {
+    let d = few()
+    let _ = press(mut d, ['/', 'B', 'É'])
+    assert d.shown == [1]
+    assert screen(mut d, 80, 24).contains(" Projects (1/4) ")
+    let _ = press(mut d, [terminal.KEY_BACKSPACE, terminal.KEY_BACKSPACE, 's', 'r', 'v', '/', 'g'])
+    assert d.query == "srv/g" && d.shown == [3]
+    let _ = press(mut d, ['x'])
+    assert screen(mut d, 80, 24).contains("No projects found.")
+    let _ = press(mut d, [terminal.KEY_ESCAPE])
+    assert !d.searching && d.query.is_empty() && d.shown.len() == 4
+}
+
+test "keeps the numbers of the whole list while searching" {
+    let d = few()
+    let _ = press(mut d, ['/', 'g', 'a'])
+    assert screen(mut d, 80, 24).contains("❯ 4. gamma")
+}
+
+test "removes whole characters from the search" {
+    let d = few()
+    let _ = press(mut d, ['/', '日', '本', terminal.KEY_BACKSPACE])
+    assert d.query == "日"
+    let _ = press(mut d, [terminal.KEY_BACKSPACE, terminal.KEY_BACKSPACE])
+    assert d.query.is_empty() && d.searching
+}
+
+test "moves within the list and stops at both ends" {
+    let d = few()
+    let _ = press(mut d, [terminal.KEY_UP])
+    assert selected_name(d) == "alpha"
+    let _ = press(mut d, [terminal.KEY_DOWN, terminal.KEY_DOWN])
+    assert selected_name(d) == "日本語"
+    let _ = press(mut d, [terminal.KEY_DOWN, terminal.KEY_DOWN, terminal.KEY_DOWN])
+    assert selected_name(d) == "gamma"
+}
+
+test "scrolls to the selected row, also after a resize" {
+    let d = many(100)
+    for _ in 0..50 { let _ = press(mut d, [terminal.KEY_DOWN]) }
+    assert screen(mut d, 60, 16).contains("❯ 51. app-50")
+    assert screen(mut d, 60, 9).contains("❯ 51. app-50")
+    assert screen(mut d, 60, 60).contains("❯ 51. app-50")
+    for _ in 0..60 { let _ = press(mut d, [terminal.KEY_DOWN]) }
+    let end = screen(mut d, 60, 16)
+    assert end.contains("❯ 100. app-99") && end.contains("  92. app-91") && !end.contains("app-90")
+}
+
+test "answers q and a" {
+    let d = few()
+    assert press(mut d, ['q']) is .Quit
+    assert d.leave is .Quit
+    assert press(mut d, ['a']) is .Quit
+    assert d.leave is .Add
+}
+
+test "ignores keys with Ctrl or Alt" {
+    let d = few()
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        assert d.press('q', terminal.MOD_CTRL) is .None
+        assert d.press('a', terminal.MOD_ALT) is .None
+    }
+}
+
+test "an empty list works" {
+    let d = Dash.new(FILE, [])
+    let _ = press(mut d, [terminal.KEY_DOWN, terminal.KEY_UP, terminal.KEY_ENTER])
+    let shown = screen(mut d, 80, 24)
+    assert shown.contains("Projects (No projects yet)") && shown.contains("No projects found.")
+    let _ = press(mut d, ['/', 'x', terminal.KEY_DOWN, terminal.KEY_ENTER])
+    assert screen(mut d, 80, 24).contains("No projects found.")
+}
+
+test "a failed open shows the reason and leaves the list alone" {
+    let d = few()
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/srv/alpha")?
+        assert d.press(terminal.KEY_ENTER, 0) is .Redraw
+        let shown = screen(mut d, 80, 24)
+        assert shown.contains(" Problem ") && shown.contains("No suitable terminal emulator found")
+        assert d.projects[0].last_opened is .None
+        assert !std.sys.Fs.exists(FILE)?
+        let _ = d.press(terminal.KEY_DOWN, 0)
+        assert screen(mut d, 80, 24).contains(" Commands ")
+        let _ = d.press(terminal.KEY_ENTER, 0)
+        assert screen(mut d, 80, 24).contains("The folder /srv/béta does not exist")
+    }
+}
+
+test "nothing from the list can control the terminal" {
+    let d = Dash.new(FILE, [nodash.project.Project { name: HOSTILE, path: HOSTILE, node_version: .Some(HOSTILE) }])
+    d.problem = .Some(HOSTILE)
+    d.query = HOSTILE
+    d.searching = true
+    d.shown = [0]
+    for rows in [24u16, 7] {
+        let app = tui.TestApp.new<()>(80, rows)
+        provide { std.sys.Clock.Fixed } {
+            let _ = app.draw { mut v => draw(mut d, mut v) }
+        }
+        let sent = app.ansi_str()
+        assert !sent.contains("\u{1b}]0;owned") && !sent.contains("\u{7}") && !sent.contains("\u{9b}") && !sent.contains("\u{202e}")
+    }
+}
+
+test "draws in every window size" {
+    let lists: Vec<Dash> = [few(), many(40), Dash.new(FILE, [])]
+    for d in mut lists {
+        for searching in [false, true] {
+            d.searching = searching
+            d.query = if searching { "a" } else { "" }
+            d.filter()
+            for cols in 1..30 {
+                for rows in 1..20 { assert screen(mut d, cols.to_u16(), rows.to_u16()).lines().len() <= rows }
+            }
+        }
+    }
+}
+
+test "a pasted text goes into the search on one line" {
+    let d = few()
+    let text = "ga\nm\u{1b}[31m"
+    let event: terminal.Event = .Paste { span: std.bytes.Span { off: 0, len: text.len().to_u32() } }
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        assert d.on_event(event, std.bytes.of_str(text)) is .None
+        d.searching = true
+        assert d.on_event(event, std.bytes.of_str(text)) is .Redraw
+    }
+    assert !terminal.has_term_hazard(d.query) && d.query.starts_with("ga")
+}

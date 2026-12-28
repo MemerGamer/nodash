@@ -74,13 +74,17 @@ pub fn fish_script(path: str, shell: str) -> str {
 
 /// The `.zshrc` in the private folder `shim`. zsh has no way to run commands and then stay
 /// interactive, so it starts with this file. It first removes its folder and gives `ZDOTDIR` back
-/// (`user_dir`, when it was set), then loads the user's own `.zshrc` and enters the project.
+/// (`user_dir`, when it was set), then loads the user's own `.zshenv` and `.zshrc`, which zsh looked
+/// for in the wrong folder, and enters the project.
 pub fn zsh_shim(path: str, shim: str, user_dir: Option<str>) -> str {
     let restore = match user_dir {
         .Some(dir) => "export ZDOTDIR=${quote_posix(dir)}",
         .None => "unset ZDOTDIR",
     }
-    let load = r#"if [ -f "${ZDOTDIR:-$HOME}/.zshrc" ]; then
+    let load = r#"if [ -f "${ZDOTDIR:-$HOME}/.zshenv" ]; then
+  . "${ZDOTDIR:-$HOME}/.zshenv"
+fi
+if [ -f "${ZDOTDIR:-$HOME}/.zshrc" ]; then
   . "${ZDOTDIR:-$HOME}/.zshrc"
 fi
 "#
@@ -147,6 +151,12 @@ pub fn private_folder(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.s
     }
 }
 
+/// Removes a folder of `private_folder`. A failure only leaves a private folder behind, which the
+/// system clears with its other temporary files, so nobody needs to hear about it.
+pub fn remove_private_folder(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
 priv fn write_shim(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { OpenError } {
     let dir = private_folder("nodash-zsh")?
     let text = zsh_shim(path, dir, std.sys.Env.var("ZDOTDIR"))
@@ -154,7 +164,7 @@ priv fn write_shim(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Ra
         std.sys.write_text(std.path.join(dir, ".zshrc"), text)?
     } catch {
         std.sys.IoError { kind, .. } => {
-            let _ = try std.sys.Fs.remove_tree(dir)
+            remove_private_folder(dir)
             fail OpenError { message: "Cannot write to $dir: ${kind.message()}" }
         },
     }
@@ -210,7 +220,7 @@ pub fn open(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys
     let shim: Option<str> = if kind(shell) is .Zsh { .Some(write_shim(path)?) } else { .None }
     try { start(command(term, shell, path, shim))? } catch {
         OpenError { message } => {
-            if shim is .Some(dir) { let _ = try std.sys.Fs.remove_tree(dir) }
+            if shim is .Some(dir) { remove_private_folder(dir) }
             fail OpenError { message }
         },
     }
