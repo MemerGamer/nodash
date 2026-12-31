@@ -1,5 +1,7 @@
 # nodash
 
+[![BloodPkg](https://bloodpkg.org/badge/memergamer/nodash.svg)](https://bloodpkg.org/pkg/memergamer/nodash/)
+
 ![demo.png](demo.png)
 
 `nodash` is a modern terminal-based project launcher and manager for nvm node projects — fast, minimal, and written in [Blood](https://github.com/anomalyco/blood).
